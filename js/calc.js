@@ -47,6 +47,7 @@ export function buildModel(rows) {
   const projects = new Map(by('Projects').map((p) => [p.Id, {
     id: p.Id, name: p.Name, currency: Number(p.Currency), colorHex: p.ColorHex,
     archived: bool(p.IsArchived), sortOrder: Number(p.SortOrder ?? 0), description: p.Description,
+    raw: p, // the row as stored, so an edit can keep every column it does not touch
   }]));
 
   const groups = new Map(by('Groups').map((g) => [g.Id, {

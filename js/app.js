@@ -12,6 +12,7 @@ import {
   normalizeName, addPerson, addQuickTitle, deleteQuickTitle, addRule, updateRule, skipRule, setRuleActive, deleteRule,
   addConversion, updateConversion, correctCash, deleteCashRow, addSalaryJob, updateSalaryJob, deleteSalaryJob, addSalary, updateSalary, deleteSalary, salaryNote, monthLabel, updateExpense, deleteExpense, hashOf, LOAN_PAYMENT_GROUP,
   addShoppingItem, updateShoppingItem, deleteShoppingItem, buyShoppingItem, unbuyShoppingItem, startNextTrip,
+  addProject, updateProject, deleteProject, addGroup, updateGroup, deleteGroup,
 } from './writes.js';
 
 const app = document.getElementById('app');
@@ -68,11 +69,12 @@ function ago(iso) {
 }
 
 const PALETTE = ['#6D8FFF', '#35D0A5', '#F0B429', '#FF6B6B', '#B884FF', '#4FC3F7'];
+const COLOR_NAME = ['Blue', 'Green', 'Amber', 'Coral', 'Purple', 'Sky'];
 
-/** The desktop's GroupColors.SlotFor: the nearest of six theme-aware colours. */
-function slot(hex) {
+/** The desktop's GroupColors.SlotFor: which of the six colours is nearest. */
+function slotIndex(hex) {
   const rgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
-  if (!/^#[0-9a-f]{6}$/i.test(hex || '')) return 'var(--g1)';
+  if (!/^#[0-9a-f]{6}$/i.test(hex || '')) return 0;
   const [r, g, b] = rgb(hex);
   let best = 0; let bestD = Infinity;
   PALETTE.forEach((p, i) => {
@@ -80,8 +82,25 @@ function slot(hex) {
     const d = (r - pr) ** 2 + (g - pg) ** 2 + (b - pb) ** 2;
     if (d < bestD) { bestD = d; best = i; }
   });
-  return `var(--g${best + 1})`;
+  return best;
 }
+
+/** The nearest of six theme-aware colours. */
+const slot = (hex) => `var(--g${slotIndex(hex) + 1})`;
+
+/** The six colours to pick from: stored as the desktop's hex, shown in this theme's shade of it. */
+function colorPicker(hex) {
+  const on = slotIndex(hex);
+  return `<div class="swatches" role="radiogroup" aria-label="Colour">${PALETTE.map((p, i) => `
+    <label class="swatch"><input type="radio" name="color" value="${p}" ${i === on ? 'checked' : ''} aria-label="${COLOR_NAME[i]}">
+      <span style="background:var(--g${i + 1})"></span></label>`).join('')}</div>`;
+}
+
+/** The colour picked. Left on the swatch it showed, a colour made on the PC keeps its own hex. */
+const pickedColor = (form, had) => (had && PALETTE[slotIndex(had)] === form.color.value ? had : form.color.value);
+
+/** One of the six that `taken` has not used yet, so something new stands apart from the rest. */
+const freeColor = (taken) => PALETTE.find((p, i) => !taken.some((hex) => slotIndex(hex) === i)) ?? PALETTE[taken.length % PALETTE.length];
 
 const initials = (name) => {
   const words = (name || '?').trim().split(/\s+/);
@@ -263,6 +282,15 @@ function renderNewPassword(error = '') {
     </form>`;
 }
 
+/** The last row of a list: making another of what it lists. */
+const addRow = (act, data, title, sub) => `<button class="row" data-act="${act}" ${data}>
+  <span class="glyph">${icon('plus')}</span>
+  <span class="main"><span class="title">${esc(title)}</span><span class="sub">${esc(sub)}</span></span></button>`;
+
+/** The line at the top of a project's or group's page: what it is, and the way to change it. */
+const editLine = (text, act, id) => `<div class="section pageline"><span>${esc(text)}</span>
+  <button class="linkish" data-act="${act}" data-id="${id}">${icon('pencil', 's14')} Edit</button></div>`;
+
 function balanceCard(currency) {
   const p = netPosition(m(), currency);
   const kv = (label, cents, cls = '') => `<div class="kv"><span>${label}</span>${moneyHtml(cents, currency, cls)}</div>`;
@@ -287,12 +315,15 @@ function renderHome() {
   frame('Expense Tracker', `
     <div class="balances">${Currencies.map(balanceCard).join('')}</div>
     <div class="section"><span>Projects</span><span>${projects.length}</span></div>
-    <div class="card list">${projects.map((p) => `
-      <button class="row" data-go="#/p/${p.id}">
+    <div class="card list">${projects.map((p) => {
+      const n = groupsOf(p.id).length;
+      return `<button class="row" data-go="#/p/${p.id}">
         <span class="avatar" style="background:${slot(p.colorHex)}">${esc(initials(p.name))}</span>
-        <span class="main"><span class="title">${esc(p.name)}</span><span class="sub">${groupsOf(p.id).length} groups</span></span>
+        <span class="main"><span class="title">${esc(p.name)}</span><span class="sub">${n === 1 ? '1 group' : `${n} groups`}</span></span>
         <span class="code">${CODE[p.currency]}</span>${icon('chev', 'chev s14')}
-      </button>`).join('') || '<div class="empty">No projects yet. Make one on your PC.</div>'}
+      </button>`;
+    }).join('')}
+      ${addRow('project-new', '', 'New project', 'Its own currency, groups and budgets')}
     </div>
     <div class="section"><span>Shopping</span></div>
     <div class="card list">
@@ -367,12 +398,14 @@ function renderProject(project) {
   }).join('');
 
   frame(project.name, `
+    ${editLine([`${CODE[c]} project`, project.description].filter(Boolean).join(' · '), 'project-edit', project.id)}
     <section class="card pad">
       <div class="sec" style="font-size:13px">Spent in this project</div>
       ${moneyHtml(spentInProject(project.id), c, 'big')}
     </section>
     <div class="section"><span>Groups</span></div>
-    <div class="card list">${rows || '<div class="empty">No groups yet.</div>'}</div>
+    <div class="card list">${rows}
+      ${addRow('group-new', `data-project="${project.id}"`, 'New group', rows ? 'Expenses with a budget, loans or conversions' : 'No groups yet: add the first one')}</div>
     <div class="section"><span>Repeating</span></div>
     <div class="card list">${repeatingRow(project)}</div>`, { back: '#/', fab: true });
 }
@@ -420,10 +453,14 @@ function entryRows(entries, currency) {
 function renderGroup(group) {
   const c = group.project?.currency ?? 0;
   const back = `#/p/${group.projectId}`;
+  const what = group.kind === GroupKind.Loan ? 'Loans'
+    : group.kind === GroupKind.Conversion ? `${CODE[c]} into ${CODE[Currencies.find((x) => x !== c)]}`
+    : isRepaymentGroup(group) ? 'Loan repayments' : 'Expenses';
+  const line = editLine([group.project?.name, what].filter(Boolean).join(' · '), 'group-edit', group.id);
 
   if (group.kind === GroupKind.Loan) {
     const loans = m().loans.filter((l) => l.groupId === group.id).sort((a, b) => isSettled(a) - isSettled(b) || b.occurredOn - a.occurredOn);
-    return frame(group.name, `<div style="margin-bottom:12px"><button class="btn primary wide" data-act="newloan" data-group="${group.id}">${icon('plus')}New loan</button></div>
+    return frame(group.name, `${line}<div style="margin-bottom:12px"><button class="btn primary wide" data-act="newloan" data-group="${group.id}">${icon('plus')}New loan</button></div>
       <div class="card list">${loans.map((l) => {
       const settled = isSettled(l);
       const overdue = !settled && l.dueDate && l.dueDate < Date.now();
@@ -456,7 +493,7 @@ function renderGroup(group) {
           <div class="amt pos" style="font-size:13px">${e.exchangedAmount !== null ? `+${esc(money(e.exchangedAmount, e.exchangedCurrency))}` : ''}</div>
           ${e.exchangedAmount ? `<div class="sub muted" style="font-size:12px">${(e.exchangedAmount / e.amount).toFixed(2)} ${SYMBOL[e.exchangedCurrency]} per ${SYMBOL[c]}</div>` : ''}</span>
       </button>`).join('');
-    return frame(group.name, `<div style="margin-bottom:12px"><button class="btn primary wide" data-act="conversion-new" data-group="${group.id}">${icon('plus')}Record a conversion</button></div>
+    return frame(group.name, `${line}<div style="margin-bottom:12px"><button class="btn primary wide" data-act="conversion-new" data-group="${group.id}">${icon('plus')}Record a conversion</button></div>
       <div class="card list">${rows || '<div class="empty">No conversions yet.</div>'}</div>`, { back, fab: true });
   }
 
@@ -470,7 +507,7 @@ function renderGroup(group) {
       t.measuredSpend > group.budget ? `Over by ${money(t.measuredSpend - group.budget, c)}` : `${money(group.budget - t.measuredSpend, c)} left`}</div>` : ''}
   </section>`;
 
-  frame(group.name, `${head}
+  frame(group.name, `${line}${head}
     ${repayments ? '<p class="hint" style="margin:12px 4px">Filled in from loan repayments. Record one from its loan.</p>'
       : `<div style="margin-top:12px"><button class="btn primary wide" data-act="expense" data-group="${group.id}">${icon('plus')}Add expense</button></div>`}
     ${entryRows(entries, c) || '<div class="empty">Nothing here yet.</div>'}`, { back, fab: !repayments });
@@ -543,12 +580,15 @@ const dateValue = (ms) => {
 /** The expense form, blank or (with `entryId`) filled in to edit that entry. */
 function openExpense(groupId, entryId = null) {
   const editing = entryId ? m().entryById.get(entryId) : null;
-  // An entry keeps its currency: its amount means nothing in the other one.
-  const projects = activeProjects().filter((p) => !editing || p.currency === editing.group.project.currency);
-  const remembered = localStorage.getItem('et.lastGroup');
   const expenseGroups = (pid) => groupsOf(pid).filter((g) => g.kind === GroupKind.Expense && !isRepaymentGroup(g));
-  const start = editing?.group ?? m().groups.get(groupId) ?? m().groups.get(remembered) ?? expenseGroups(projects[0]?.id)[0];
-  if (!start) return toast('Make an expense group on the PC first.', true);
+  // An entry keeps its currency: its amount means nothing in the other one. A project with no
+  // expense group yet has nothing to pick, so it is left out.
+  const projects = activeProjects().filter((p) => (!editing || p.currency === editing.group.project.currency)
+    && (expenseGroups(p.id).length || p.id === editing?.group.projectId));
+  const remembered = localStorage.getItem('et.lastGroup');
+  const offered = (g) => g && projects.some((p) => p.id === g.projectId) && expenseGroups(g.projectId).includes(g);
+  const start = editing?.group ?? [m().groups.get(groupId), m().groups.get(remembered)].find(offered) ?? expenseGroups(projects[0]?.id)[0];
+  if (!start) return toast('Make an expense group first: open a project and tap New group.', true);
 
   pickedFiles = [];
   keptFiles = editing ? attachmentsOf(editing.id) : [];
@@ -738,7 +778,7 @@ function openNewLoan(groupId, personId, loanId = null) {
   const loanGroups = (pid) => groupsOf(pid).filter((g) => g.kind === GroupKind.Loan);
   const projects = activeProjects().filter((p) => loanGroups(p.id).length);
   const start = editing?.group ?? m().groups.get(groupId) ?? m().groups.get(localStorage.getItem('et.lastLoanGroup')) ?? loanGroups(projects[0]?.id)[0];
-  if (!start || start.kind !== GroupKind.Loan) return toast('Make a loans group on the PC first.', true);
+  if (!start || start.kind !== GroupKind.Loan) return toast('Make a loans group first: open a project and tap New group.', true);
 
   const person = personId ? m().people.get(personId) : null;
   const value = (v) => esc(v ?? '');
@@ -1001,6 +1041,139 @@ function openPerson(id) {
       <button class="btn primary" data-act="newloan" data-person="${ledger.person.id}">${icon('plus')}New loan</button></div>`);
 }
 
+// ---------- Projects and groups ----------
+
+const KIND_NAME = ['Expenses', 'Loans', 'Conversions'];
+const PERIOD_NAME = ['In total', 'Each week', 'Each month', 'Each year'];
+
+/** Making a project, or (with `projectId`) changing one. Its currency is fixed once it has groups. */
+function openProjectForm(projectId = null) {
+  const editing = projectId ? m().projects.get(projectId) : null;
+  const groupCount = editing ? [...m().groups.values()].filter((g) => g.projectId === editing.id).length : 0;
+  const fixed = groupCount > 0;
+  const sheet = openSheet(`<form data-form="project" ${editing ? `data-id="${editing.id}"` : ''}>
+    <h2>${editing ? 'Edit project' : 'New project'}</h2>
+    <div class="subtitle">${editing ? (groupCount ? `${groupCount === 1 ? '1 group' : `${groupCount} groups`} in it.` : 'No groups in it yet.')
+      : 'A home, a trip, a business: it keeps its own groups and budgets, in one currency.'}</div>
+    <div class="field"><label>Name</label><input class="input" name="name" required autocomplete="off" placeholder="Household" value="${esc(editing?.name ?? '')}"></div>
+    <div class="field"><label>Currency</label><select class="input" name="currency" ${fixed ? 'disabled' : ''}>
+      ${Currencies.map((c) => `<option value="${c}" ${c === (editing?.currency ?? Currencies[0]) ? 'selected' : ''}>${CODE[c]} · ${SYMBOL[c]}</option>`).join('')}</select>
+      <div class="hint" data-role="cash"></div></div>
+    <div class="field"><label>Colour</label>${colorPicker(editing?.colorHex ?? freeColor(activeProjects().map((p) => p.colorHex)))}</div>
+    <div class="field"><label>Description <span class="opt">(optional)</span></label>
+      <input class="input" name="description" autocomplete="off" placeholder="What it is for" value="${esc(editing?.description ?? '')}"></div>
+    <div class="actions">${editing && !fixed
+      ? `<button type="button" class="btn danger" data-act="delete-project" data-id="${editing.id}">${icon('close')}Delete</button>`
+      : '<button type="button" class="btn" data-act="close">Cancel</button>'}
+      <button class="btn primary" type="submit">${editing ? 'Save changes' : 'Make project'}</button></div>
+  </form>`);
+
+  const form = sheet.querySelector('form');
+  const cash = () => {
+    const c = Number(form.currency.value);
+    sheet.querySelector('[data-role=cash]').textContent = fixed
+      ? `Its groups count in ${CODE[c]}, so that stays.` : `Its expenses come off your ${CASH_NAME[c]} cash.`;
+  };
+  cash();
+  form.currency.addEventListener('change', cash);
+  if (!editing) form.name.focus();
+}
+
+async function submitProject(form) {
+  const editing = form.dataset.id ? m().projects.get(form.dataset.id) : null;
+  const values = {
+    name: form.name.value, currency: Number(form.currency.value), colorHex: pickedColor(form, editing?.colorHex),
+    description: form.description.value,
+  };
+  let changes;
+  try {
+    changes = editing ? updateProject(m(), editing, values) : addProject(m(), values);
+  } catch (e) {
+    return sheetProblem(form, e.message);
+  }
+  const { Name: name } = changes[0].data;
+  await save(changes, editing ? `Saved ${name}.` : `Made ${name}. Add its first group next.`);
+  if (!editing) location.hash = `#/p/${changes[0].id}`;
+}
+
+/** Adding a group to a project, or (with `groupId`) changing one. Its kind is fixed once it is made. */
+function openGroupForm(projectId, groupId = null) {
+  const editing = groupId ? m().groups.get(groupId) : null;
+  const project = editing?.project ?? m().projects.get(projectId);
+  if (!project) return;
+  const repayments = !!editing && isRepaymentGroup(editing);
+  const empty = !!editing && !m().entries.some((e) => e.groupId === editing.id) && !m().recurring.some((r) => r.groupId === editing.id);
+  const other = Currencies.find((c) => c !== project.currency);
+  // The period a budget has, or a month for a new one.
+  const period = editing && (editing.budget !== null || editing.period !== Period.Total) ? editing.period : Period.Month;
+
+  const sheet = openSheet(`<form data-form="group" data-project="${project.id}" ${editing ? `data-id="${editing.id}"` : ''}>
+    <h2>${editing ? 'Edit group' : 'New group'}</h2>
+    <div class="subtitle">In ${esc(project.name)}${editing ? ` · ${esc(repayments ? 'Loan repayments' : KIND_NAME[editing.kind] ?? '')}` : ''}</div>
+    ${editing ? '' : `<div class="field"><label>What goes in it?</label><select class="input" name="kind">
+      <option value="${GroupKind.Expense}">Expenses: things you pay for</option>
+      <option value="${GroupKind.Loan}">Loans: money you borrow or lend</option>
+      <option value="${GroupKind.Conversion}">Conversions: ${CODE[project.currency]} changed into ${CODE[other]}</option></select></div>`}
+    <div class="field"><label>Name</label><input class="input" name="name" required autocomplete="off" placeholder="Groceries"
+      value="${esc(editing?.name ?? '')}" ${repayments ? 'readonly' : ''}>
+      ${repayments ? '<div class="hint">Repayments are filed here by this name, so it keeps it.</div>' : ''}</div>
+    <div class="field"><label>Colour</label>${colorPicker(editing?.colorHex ?? freeColor(groupsOf(project.id).map((g) => g.colorHex)))}</div>
+    <div class="two" data-role="budget">
+      <div class="field"><label>Budget (${SYMBOL[project.currency]}) <span class="opt">(optional)</span></label>
+        <input class="input amount" name="budget" inputmode="decimal" placeholder="None"
+          value="${editing && editing.budget !== null ? (editing.budget / 100).toFixed(2) : ''}"></div>
+      <div class="field"><label>Period</label><select class="input" name="period">${[Period.Month, Period.Week, Period.Year, Period.Total].map((p) =>
+        `<option value="${p}" ${p === period ? 'selected' : ''}>${PERIOD_NAME[p]}</option>`).join('')}</select></div>
+    </div>
+    <div class="actions">${editing && empty
+      ? `<button type="button" class="btn danger" data-act="delete-group" data-id="${editing.id}">${icon('close')}Delete</button>`
+      : '<button type="button" class="btn" data-act="close">Cancel</button>'}
+      <button class="btn primary" type="submit">${editing ? 'Save changes' : 'Add group'}</button></div>
+  </form>`);
+
+  // Only expense groups have a budget; "Loan payments" is filled in from repayments, so has none.
+  const form = sheet.querySelector('form');
+  const fit = () => {
+    const kind = editing ? editing.kind : Number(form.kind.value);
+    sheet.querySelector('[data-role=budget]').hidden = kind !== GroupKind.Expense || repayments;
+    if (!editing) form.name.placeholder = ['Groceries', 'Loans', 'Currency exchange'][kind];
+  };
+  fit();
+  form.kind?.addEventListener('change', fit);
+  if (!editing) form.name.focus();
+}
+
+async function submitGroup(form) {
+  const editing = form.dataset.id ? m().groups.get(form.dataset.id) : null;
+  const project = m().projects.get(form.dataset.project);
+  const typed = form.querySelector('[data-role=budget]').hidden ? '' : form.budget.value.trim();
+  const budget = typed ? parseAmount(typed) : null;
+  if (typed && !(budget > 0)) return sheetProblem(form, 'A budget has to be a number more than zero, or leave it empty.');
+
+  const values = { name: form.name.value, colorHex: pickedColor(form, editing?.colorHex), budget, period: Number(form.period.value) };
+  let changes;
+  try {
+    changes = editing ? updateGroup(m(), editing, values)
+      : addGroup(m(), { ...values, projectId: project.id, kind: Number(form.kind.value) });
+  } catch (e) {
+    return sheetProblem(form, e.message);
+  }
+  const { Name: name } = changes[0].data;
+  await save(changes, editing ? `Saved ${name}.` : `Added ${name} to ${project.name}.`);
+}
+
+/**
+ * Takes in what changed elsewhere before something is deleted, so "there is nothing in it" is
+ * not judged on an old picture. With no connection, it goes by what the phone has.
+ */
+async function catchUp() {
+  if (DEMO || !api.isSignedIn()) return;
+  try {
+    await store.sync();
+    await reload();
+  } catch { /* offline */ }
+}
+
 // ---------- Money in, money out, corrections ----------
 
 const SOURCE_LABEL = ['Received', 'Correction', 'Expense', 'Loan repaid', 'Paid to you', 'Conversion', 'Loan taken', 'Lent out'];
@@ -1204,7 +1377,7 @@ function openConversion(groupId, entryId = null) {
   const editing = entryId ? m().entryById.get(entryId) : null;
   const group = editing?.group ?? m().groups.get(groupId)
     ?? [...m().groups.values()].find((g) => g.kind === GroupKind.Conversion && !g.archived && g.project && !g.project.archived);
-  if (!group) return toast('Make a conversion group on the PC first.', true);
+  if (!group) return toast('Make a conversion group first: open a project and tap New group.', true);
   const from = group.project.currency;
   const into = editing?.exchangedCurrency ?? Currencies.find((c) => c !== from);
   const value = (v) => esc(v ?? '');
@@ -1787,6 +1960,28 @@ document.addEventListener('click', async (event) => {
     entry: () => openEntry(el.dataset.id),
     loan: () => openLoan(el.dataset.id),
     person: () => openPerson(el.dataset.id),
+    'project-new': () => openProjectForm(),
+    'project-edit': () => openProjectForm(el.dataset.id),
+    'group-new': () => openGroupForm(el.dataset.project),
+    'group-edit': () => openGroupForm(null, el.dataset.id),
+    'delete-project': async () => {
+      const p = m().projects.get(el.dataset.id);
+      if (!p || !confirm(`Delete ${p.name}? It has no groups, so nothing else goes with it.`)) return;
+      await catchUp();
+      let changes;
+      try { changes = deleteProject(m(), p); } catch (e) { closeSheet(); return toast(e.message, true); }
+      await save(changes, `Deleted ${p.name}.`);
+      location.hash = '#/';
+    },
+    'delete-group': async () => {
+      const g = m().groups.get(el.dataset.id);
+      if (!g || !confirm(`Delete ${g.name}? Nothing has been filed in it.`)) return;
+      await catchUp();
+      let changes;
+      try { changes = deleteGroup(m(), g); } catch (e) { closeSheet(); return toast(e.message, true); }
+      await save(changes, `Deleted ${g.name}.`);
+      location.hash = `#/p/${g.projectId}`;
+    },
     account: openAccount,
     forgot: () => renderForgot(),
     tosignin: () => renderSignIn(),
@@ -1917,6 +2112,8 @@ document.addEventListener('submit', async (event) => {
     if (form.dataset.form === 'person') await submitAddPerson(form);
     if (form.dataset.form === 'rule') await submitRule(form);
     if (form.dataset.form === 'conversion') await submitConversion(form);
+    if (form.dataset.form === 'project') await submitProject(form);
+    if (form.dataset.form === 'group') await submitGroup(form);
     if (form.dataset.form === 'title-add') {
       let changes;
       try { changes = addQuickTitle(m(), form.name.value); } catch (e) { return toast(e.message, true); }

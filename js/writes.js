@@ -1,7 +1,7 @@
 // Rows the phone creates, written exactly as the desktop stores them: every column present,
 // ids as upper-case GUIDs, money in cents, dates as .NET ticks (strings), flags as 0/1.
 // test/writes.test.mjs checks the column sets against rows the desktop wrote.
-import { msToTicks, GroupKind, Direction, money, remaining, previousSalary, salaryChange, advanceDue, netPosition } from './calc.js';
+import { msToTicks, GroupKind, Direction, Period, money, remaining, previousSalary, salaryChange, advanceDue, netPosition } from './calc.js';
 
 export const LOAN_PAYMENT_GROUP = Object.freeze({ name: 'Loan payments', icon: 'Receipt', colorHex: '#F0A868' });
 
@@ -198,13 +198,11 @@ function repaymentGroupId(model, projectId, changes) {
   }
 
   const groupId = newId();
-  const nextOrder = Math.max(-1, ...[...model.groups.values()].filter((g) => g.projectId === projectId).map((g) => g.sortOrder)) + 1;
   changes.push({
-    tbl: 'Groups', id: groupId, data: {
-      Id: groupId, ProjectId: projectId, Name: LOAN_PAYMENT_GROUP.name, Kind: GroupKind.Expense,
-      Icon: LOAN_PAYMENT_GROUP.icon, ColorHex: LOAN_PAYMENT_GROUP.colorHex, Budget: null, SortOrder: nextOrder,
-      IsArchived: 0, CreatedAt: nowTicks(), BudgetPeriod: 0, SubBudget: null, SubBudgetPeriod: 0,
-    },
+    tbl: 'Groups', id: groupId, data: groupRow({
+      id: groupId, projectId, name: LOAN_PAYMENT_GROUP.name, kind: GroupKind.Expense, icon: LOAN_PAYMENT_GROUP.icon,
+      colorHex: LOAN_PAYMENT_GROUP.colorHex, sortOrder: nextGroupOrder(model, projectId),
+    }),
   });
   return groupId;
 }
@@ -686,4 +684,141 @@ export function updateConversion(entry, { title, amount, exchangedAmount, exchan
       ...conversionFields({ amount, exchangedAmount, exchangedCurrency, quotedRate }),
     },
   }];
+}
+
+// ---------- Projects and groups ----------
+
+/** A group's row, with every column the desktop gives one. */
+function groupRow({ id, projectId, name, kind, icon, colorHex, budget = null, period = Period.Total, sortOrder }) {
+  return {
+    Id: id, ProjectId: projectId, Name: name, Kind: kind, Icon: icon, ColorHex: colorHex, Budget: budget, SortOrder: sortOrder,
+    IsArchived: 0, CreatedAt: nowTicks(), BudgetPeriod: period, SubBudget: null, SubBudgetPeriod: 0,
+  };
+}
+
+/** Where a new group goes in its project: after every group it has, archived ones too. */
+function nextGroupOrder(model, projectId) {
+  return Math.max(-1, ...[...model.groups.values()].filter((g) => g.projectId === projectId).map((g) => g.sortOrder)) + 1;
+}
+
+/**
+ * The icon a new group gets. The phone shows none, but the PC does: a new group takes the one
+ * its kind has most there, so it looks like the rest; the "Loan payments" one when there are none.
+ */
+function iconFor(model, kind) {
+  const counts = new Map();
+  for (const g of model.groups.values()) {
+    if (g.kind === kind && g.name !== LOAN_PAYMENT_GROUP.name && g.raw.Icon) counts.set(g.raw.Icon, (counts.get(g.raw.Icon) ?? 0) + 1);
+  }
+  return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? LOAN_PAYMENT_GROUP.icon;
+}
+
+const sameName = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
+
+/** A group's name, tidied, once it is known to be free in its project. */
+function groupName(model, projectId, name, self = null) {
+  const tidy = (name || '').trim();
+  if (!tidy) throw new Error('Give the group a name.');
+  if (self?.name === LOAN_PAYMENT_GROUP.name) {
+    if (tidy !== self.name) throw new Error(`${self.name} keeps its name: repayments are filed in it by that name.`);
+    return tidy;
+  }
+  if (sameName(tidy, LOAN_PAYMENT_GROUP.name)) {
+    throw new Error(`${LOAN_PAYMENT_GROUP.name} is kept for loan repayments: the app makes it the first time you pay one back.`);
+  }
+  const taken = [...model.groups.values()].find((g) => g.projectId === projectId && g.id !== self?.id && sameName(g.name, tidy));
+  if (taken) throw new Error(`This project already has a group called ${taken.name}${taken.archived ? ', archived on the PC' : ''}.`);
+  return tidy;
+}
+
+/**
+ * A new group, last in its project. An expense group can have a budget (`period` says whether it
+ * is for each week, month or year, or in total); loans and conversions have none.
+ */
+export function addGroup(model, { projectId, name, kind, colorHex, budget = null, period = Period.Total }) {
+  const id = newId();
+  const budgeted = kind === GroupKind.Expense && budget !== null;
+  return [{
+    tbl: 'Groups', id, data: groupRow({
+      id, projectId, name: groupName(model, projectId, name), kind, icon: iconFor(model, kind), colorHex,
+      budget: budgeted ? toCents(budget) : null, period: budgeted ? period : Period.Total, sortOrder: nextGroupOrder(model, projectId),
+    }),
+  }];
+}
+
+/**
+ * A group renamed, recoloured or budgeted differently. Its kind and project stay: what is in it
+ * belongs to both. A budget taken away leaves the period it had.
+ */
+export function updateGroup(model, group, { name, colorHex, budget = null, period = group.period }) {
+  const data = { ...group.raw, Name: groupName(model, group.projectId, name, group), ColorHex: colorHex };
+  if (group.kind === GroupKind.Expense && group.name !== LOAN_PAYMENT_GROUP.name) {
+    data.Budget = budget === null ? null : toCents(budget);
+    if (budget !== null) data.BudgetPeriod = period;
+  }
+  return [{ tbl: 'Groups', id: group.id, data }];
+}
+
+/** Removes a group with nothing in it: no entries and no repeating expenses. */
+export function deleteGroup(model, group) {
+  if (model.entries.some((e) => e.groupId === group.id) || model.recurring.some((r) => r.groupId === group.id)) {
+    throw new Error(`${group.name} has entries in it now, so it stays.`);
+  }
+  return [{ tbl: 'Groups', id: group.id, data: null }];
+}
+
+/**
+ * A new project's row. The phone never made one before and has not seen the desktop's columns
+ * for it, so it takes them from the projects already there: every column present, as the
+ * desktop stores them. A column the phone does not know is left empty where some project leaves
+ * it empty, and otherwise takes a project's value, so one the desktop needs is never missing.
+ * With no project yet to go by, the columns the phone knows.
+ */
+function projectRow(model, values) {
+  const rows = [...model.projects.values()].map((p) => p.raw);
+  if (!rows.length) return values;
+  const columns = [...new Set(rows.flatMap((r) => Object.keys(r)))];
+  const borrowed = (column) => (rows.some((r) => r[column] === null) ? null : rows.find((r) => column in r)[column]);
+  return Object.fromEntries(columns.map((column) => [column, column in values ? values[column] : borrowed(column)]));
+}
+
+function projectName(model, name, self = null) {
+  const tidy = (name || '').trim();
+  if (!tidy) throw new Error('Give the project a name.');
+  const taken = [...model.projects.values()].find((p) => p.id !== self?.id && sameName(p.name, tidy));
+  if (taken) throw new Error(`There is already a project called ${taken.name}${taken.archived ? ', archived on the PC' : ''}.`);
+  return tidy;
+}
+
+const hasGroups = (model, projectId) => [...model.groups.values()].some((g) => g.projectId === projectId);
+
+/** A new project, last on the list. Its expenses come off the cash of its currency. */
+export function addProject(model, { name, currency, colorHex, description }) {
+  const id = newId();
+  return [{
+    tbl: 'Projects', id, data: projectRow(model, {
+      Id: id, Name: projectName(model, name), Description: description?.trim() ? description.trim() : null,
+      Currency: currency, ColorHex: colorHex, SortOrder: Math.max(-1, ...[...model.projects.values()].map((p) => p.sortOrder)) + 1,
+      IsArchived: 0, CreatedAt: nowTicks(),
+    }),
+  }];
+}
+
+/** A project renamed, recoloured or described. Its currency changes only while it has no groups to count in it. */
+export function updateProject(model, project, { name, colorHex, description, currency = project.currency }) {
+  if (currency !== project.currency && hasGroups(model, project.id)) {
+    throw new Error(`${project.name} has groups, so it keeps its currency: their amounts are in it.`);
+  }
+  return [{
+    tbl: 'Projects', id: project.id, data: {
+      ...project.raw, Name: projectName(model, name, project), Currency: currency, ColorHex: colorHex,
+      Description: description?.trim() ? description.trim() : null,
+    },
+  }];
+}
+
+/** Removes a project with nothing in it: no groups, archived ones included. */
+export function deleteProject(model, project) {
+  if (hasGroups(model, project.id)) throw new Error(`${project.name} has groups in it now, so it stays.`);
+  return [{ tbl: 'Projects', id: project.id, data: null }];
 }
