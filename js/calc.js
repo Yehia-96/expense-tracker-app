@@ -392,6 +392,27 @@ export function groupTotals(model, group, atMs = Date.now(), offsetMinutes) {
   };
 }
 
+/**
+ * What a group came to in each month of the device's calendar, newest first (phone only): every
+ * month from the one its first entry is in to this one, or to a later one an entry is dated in,
+ * months with nothing in them included. [{ start, end, total, count }]
+ */
+export function monthlyTotals(model, group, atMs = Date.now()) {
+  const inGroup = model.entries.filter((e) => e.groupId === group.id && e.occurredOn !== null);
+  if (!inGroup.length) return [];
+  const first = Math.min(...inGroup.map((e) => e.occurredOn));
+  const top = new Date(Math.max(atMs, ...inGroup.map((e) => e.occurredOn)));
+  const months = [];
+  for (let back = 0; back < 240; back++) { // twenty years at most, should a date be garbled
+    const start = new Date(top.getFullYear(), top.getMonth() - back, 1).getTime();
+    const end = new Date(top.getFullYear(), top.getMonth() - back + 1, 1).getTime();
+    const inMonth = inGroup.filter((e) => e.occurredOn >= start && e.occurredOn < end);
+    months.push({ start, end, total: inMonth.reduce((s, e) => s + e.amount, 0), count: inMonth.length });
+    if (start <= first) break;
+  }
+  return months;
+}
+
 /** PeopleService.GetLedgersAsync: each person with their loans, totals per currency. */
 export function peopleLedgers(model) {
   return [...model.people.values()]

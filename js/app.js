@@ -3,7 +3,7 @@
 import * as api from './api.js';
 import * as store from './store.js';
 import {
-  buildModel, netPosition, groupTotals, peopleLedgers, remaining, paidSoFar, isSettled, perKg,
+  buildModel, netPosition, groupTotals, monthlyTotals, peopleLedgers, remaining, paidSoFar, isSettled, perKg,
   Currencies, GroupKind, Direction, Period, SYMBOL, money, monthKey, salaryDue, previousSalary, salaryChange,
   RecurrenceUnit, frequencyText, advanceDue, cashFlow, CashSource,
 } from './calc.js';
@@ -58,6 +58,7 @@ const dayFmt = new Intl.DateTimeFormat('en-GB', { weekday: 'short', day: 'numeri
 const dateFmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 const shortFmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' });
 const monthFmt = new Intl.DateTimeFormat('en-GB', { month: 'long' });
+const monthYearFmt = new Intl.DateTimeFormat('en-GB', { month: 'long', year: 'numeric' });
 
 function ago(iso) {
   if (!iso) return 'Not synced yet';
@@ -465,6 +466,32 @@ function windowLabel(group, t) {
   return String(new Date(t.window.start).getFullYear());
 }
 
+/**
+ * A budgeted group's total for each month, newest first. Against a monthly budget each month
+ * shows how it did; with a weekly, yearly or overall budget, what it came to.
+ */
+function monthRows(group, currency) {
+  const months = monthlyTotals(m(), group);
+  if (!months.length) return '';
+  const monthly = group.period === Period.Month;
+  const now = Date.now();
+  const thisYear = new Date(now).getFullYear();
+  return `<div class="section"><span>By month</span></div>
+    <div class="card list">${months.map((mo) => {
+      const current = mo.start <= now && now < mo.end;
+      const over = monthly && mo.total > group.budget;
+      const name = (new Date(mo.start).getFullYear() === thisYear ? monthFmt : monthYearFmt).format(new Date(mo.start));
+      const sub = !monthly ? (mo.count === 1 ? '1 entry' : `${mo.count} entries`)
+        : over ? `Over by ${money(mo.total - group.budget, currency)}`
+          : `${money(group.budget - mo.total, currency)} ${current ? 'left' : 'under'}`;
+      return `<div class="row" style="flex-wrap:wrap">
+        <span class="main"><span class="title">${esc(name)}${current ? ' so far' : ''}</span><span class="sub">${esc(sub)}</span>
+          ${monthly ? bar(mo.total, group.budget) : ''}</span>
+        <span class="end">${moneyHtml(mo.total, currency, `row-amt ${over ? 'neg' : ''}`)}</span>
+      </div>`;
+    }).join('')}</div>`;
+}
+
 function entryRows(entries, currency) {
   const byDay = new Map();
   for (const e of [...entries].sort((a, b) => b.occurredOn - a.occurredOn)) {
@@ -542,9 +569,11 @@ function renderGroup(group) {
       t.measuredSpend > group.budget ? `Over by ${money(t.measuredSpend - group.budget, c)}` : `${money(group.budget - t.measuredSpend, c)} left`}</div>` : ''}
   </section>`;
 
+  const months = group.budget !== null ? monthRows(group, c) : '';
   frame(group.name, `${line}${head}
     ${repayments ? '<p class="hint" style="margin:12px 4px">Filled in from loan repayments. Record one from its loan.</p>'
       : `<div style="margin-top:12px"><button class="btn primary wide" data-act="expense" data-group="${group.id}">${icon('plus')}Add expense</button></div>`}
+    ${months ? `${months}<div class="section"><span>Entries</span></div>` : ''}
     ${entryRows(entries, c) || '<div class="empty">Nothing here yet.</div>'}`, { back, fab: !repayments });
 }
 
