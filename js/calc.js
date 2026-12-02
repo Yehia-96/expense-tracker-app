@@ -62,7 +62,7 @@ export function buildModel(rows) {
   const entries = by('Entries').map((e) => ({
     id: e.Id, type: e.EntryType, groupId: e.GroupId, group: groups.get(e.GroupId) ?? null,
     title: e.Title, note: e.Note, amount: cents(e.Amount), occurredOn: ticksToMs(e.OccurredOn),
-    payee: e.Payee, loanPaymentId: e.LoanPaymentId ?? null,
+    payee: e.Payee, loanPaymentId: e.LoanPaymentId ?? null, ruleId: e.RecurringRuleId ?? null,
     exchangedAmount: cents(e.ExchangedAmount),
     exchangedCurrency: e.ExchangedCurrency === null || e.ExchangedCurrency === undefined ? null : Number(e.ExchangedCurrency),
     quotedRate: e.QuotedRate === null || e.QuotedRate === undefined ? null : Number(e.QuotedRate) / 1_000_000,
@@ -263,7 +263,7 @@ export function cashFlow(model, currency, incoming) {
   return rows.sort((a, b) => b.occurredOn - a.occurredOn);
 }
 
-// ---------- Repeating entries (booked by the PC; the phone keeps the rules) ----------
+// ---------- Repeating entries (booked by the phone or the PC, whichever gets there first) ----------
 
 /**
  * The due date after `ms`, stepped exactly as the desktop's RecurringRule.AdvanceDueDate steps

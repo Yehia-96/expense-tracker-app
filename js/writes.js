@@ -607,8 +607,10 @@ export function deleteQuickTitle(model, name) {
 }
 
 // ---------- Repeating entries: the rules, as the desktop's RecurringService writes them ----------
-// The PC books what a rule owes when it opens. The phone only keeps the rules: two devices
-// booking the same rule before they synced would file the rent twice.
+// What a rule owes is booked by whichever device gets there first: the PC when it opens, the
+// phone right after a sync, when it already has what the PC booked and the date the PC moved
+// the rule on to. Should both book the same one before either has synced, the phone takes its
+// copy back (unbookDoubles).
 
 /** A new rule. It first falls due on the day it starts. */
 export function addRule({ groupId, title, amount, unit, interval, startsOn, endsOn = null, note }) {
@@ -649,6 +651,99 @@ export function setRuleActive(rule, active) {
 /** Deletes a rule. What it already booked stays: those are expenses that happened. */
 export function deleteRule(rule) {
   return [{ tbl: 'RecurringRules', id: rule.id, data: null }];
+}
+
+/** Two entries of one rule this close together are the same time it fell due, booked twice. */
+const SAME_DUE_MS = 12 * 3_600_000;
+
+/** The most entries one rule books in one go; any more follow on the next sync. */
+const BOOK_AT_MOST = 500;
+
+/**
+ * The id the phone gives the entry it books for one time a rule fell due. It is worked out from
+ * the rule and the date, so any phone that books that same one gives it the same id, and the
+ * two copies end up as one row.
+ */
+export function bookingId(ruleId, dueOn) {
+  const text = `${ruleId}@${msToTicks(dueOn)}`;
+  const lanes = [[0x811c9dc5, 0x01000193], [0x9e3779b9, 0x5bd1e995], [0x85ebca6b, 0x27d4eb2d], [0xc2b2ae35, 0x165667b1]];
+  const hex = lanes.map(([seed, factor]) => {
+    let h = seed;
+    for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), factor);
+    h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+    h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+    return ((h ^ (h >>> 16)) >>> 0).toString(16).padStart(8, '0');
+  }).join('').toUpperCase();
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/**
+ * What the repeating expenses owe up to `now`, booked as the desktop's RecurringService books
+ * them: an expense for each time a rule fell due (through its end date), dated when it did, and
+ * the rule moved on to its next date. One already booked (by the PC, or another phone) is not
+ * booked again, but its rule still moves on. A rule in an archived or missing group or project
+ * is left for the PC.
+ */
+export function bookDueRules(model, now = Date.now()) {
+  const changes = [];
+  for (const rule of model.recurring) {
+    const group = rule.group;
+    if (!rule.isActive || !(rule.interval >= 1) || rule.nextDueOn === null || rule.amount === null) continue;
+    if (!group || group.archived || group.kind !== GroupKind.Expense || !group.project || group.project.archived) continue;
+
+    const booked = model.expenses.filter((e) => e.ruleId === rule.id).map((e) => e.occurredOn);
+    let due = rule.nextDueOn;
+    for (let n = 0; n < BOOK_AT_MOST && due <= now && (rule.endsOn === null || due <= rule.endsOn); n++) {
+      if (!booked.some((on) => Math.abs(on - due) < SAME_DUE_MS)) {
+        const id = bookingId(rule.id, due);
+        changes.push({
+          tbl: 'Entries', id, data: {
+            ...expenseRow({ id, groupId: rule.groupId, title: rule.title ?? '', amountCents: rule.amount, occurredOn: due, note: rule.note }),
+            RecurringRuleId: rule.id,
+          },
+        });
+      }
+      const next = advanceDue(due, rule.unit, rule.interval);
+      if (!(next > due)) break;
+      due = next;
+    }
+    if (due !== rule.nextDueOn) changes.push({ tbl: 'RecurringRules', id: rule.id, data: { ...rule.raw, NextDueOn: msToTicks(due) } });
+  }
+  return changes;
+}
+
+/**
+ * Where one time a rule fell due was booked twice (by the phone and the PC, before either had
+ * synced), takes back the copies nobody has touched since, so it counts once. The one kept is a
+ * copy that was edited or given tags or receipts, failing that the PC's. Only doubles the phone
+ * had a hand in are looked at: two copies both made by the PC are left as they are.
+ */
+export function unbookDoubles(model) {
+  const touched = (e) => (e.raw.UpdatedAt !== null && e.raw.UpdatedAt !== undefined) || e.tags.length > 0
+    || model.attachments.some((a) => a.entryId === e.id);
+  const bookedHere = (e) => e.id === bookingId(e.ruleId, e.occurredOn);
+
+  const byRule = new Map();
+  for (const e of model.expenses) {
+    if (e.ruleId && e.occurredOn !== null) byRule.set(e.ruleId, [...(byRule.get(e.ruleId) ?? []), e]);
+  }
+
+  const changes = [];
+  for (const entries of byRule.values()) {
+    entries.sort((a, b) => a.occurredOn - b.occurredOn);
+    for (let i = 0; i < entries.length;) {
+      let j = i + 1;
+      while (j < entries.length && entries[j].occurredOn - entries[i].occurredOn < SAME_DUE_MS) j++;
+      const copies = entries.slice(i, j);
+      i = j;
+      if (copies.length < 2 || !copies.some(bookedHere)) continue;
+      const keep = copies.find(touched) ?? copies.find((e) => !bookedHere(e)) ?? copies[0];
+      for (const e of copies) {
+        if (e !== keep && !touched(e)) changes.push({ tbl: 'Entries', id: e.id, data: null });
+      }
+    }
+  }
+  return changes;
 }
 
 // ---------- Conversions: money changed from a project's currency into the other ----------

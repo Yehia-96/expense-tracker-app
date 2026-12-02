@@ -12,7 +12,7 @@ import {
   normalizeName, addPerson, addQuickTitle, deleteQuickTitle, addRule, updateRule, skipRule, setRuleActive, deleteRule,
   addConversion, updateConversion, correctCash, deleteCashRow, addSalaryJob, updateSalaryJob, deleteSalaryJob, addSalary, updateSalary, deleteSalary, salaryNote, monthLabel, updateExpense, deleteExpense, hashOf, LOAN_PAYMENT_GROUP,
   addShoppingItem, updateShoppingItem, deleteShoppingItem, buyShoppingItem, unbuyShoppingItem, startNextTrip,
-  addProject, updateProject, deleteProject, addGroup, updateGroup, deleteGroup,
+  addProject, updateProject, deleteProject, addGroup, updateGroup, deleteGroup, bookDueRules, unbookDoubles,
 } from './writes.js';
 
 const app = document.getElementById('app');
@@ -151,14 +151,17 @@ async function reload() {
 }
 
 async function syncNow({ quiet = false } = {}) {
-  if (DEMO || !api.isSignedIn() || state.syncing) return;
+  if (DEMO) return bookRepeating(); // no server to sync with: only what has fallen due
+  if (!api.isSignedIn() || state.syncing) return;
   state.syncing = true;
   renderTopbar();
   try {
     const pulled = await store.sync();
     state.syncError = null;
     await reload();
-    if (pulled && !quiet) toast(pulled === 1 ? '1 change came in.' : `${pulled} changes came in.`);
+    // Only now, with what the PC booked already in, are the rules' next dates the latest.
+    const booked = await bookRepeating();
+    if (pulled && !quiet && !booked) toast(pulled === 1 ? '1 change came in.' : `${pulled} changes came in.`);
   } catch (e) {
     state.syncError = e.message || String(e);
     if (!quiet) toast(`Could not sync: ${state.syncError}`, true);
@@ -169,17 +172,49 @@ async function syncNow({ quiet = false } = {}) {
   }
 }
 
-/** Saves rows made here, shows them at once, and sends them. */
-async function save(changes, message) {
+/** Keeps rows made here on the phone, to go out with the next sync (in the demo, in memory). */
+async function keepHere(changes) {
   if (DEMO) {
     demoRows = [...demoRows.filter((r) => !changes.some((c) => c.tbl === r.tbl && c.id === r.id)), ...changes.filter((c) => c.data)];
   } else {
     await store.write(changes);
   }
+}
+
+/** Saves rows made here, shows them at once, and sends them. */
+async function save(changes, message) {
+  await keepHere(changes);
   closeSheet();
   await reload();
   toast(message);
   syncNow({ quiet: true });
+}
+
+/**
+ * Books what the repeating expenses owe now (writes.js bookDueRules), takes back a copy the PC
+ * booked as well (unbookDoubles), sends it all at once and says what it did. Runs right after
+ * a sync. Returns whether it changed anything.
+ */
+async function bookRepeating() {
+  if (!state.model) return false;
+  const doubles = unbookDoubles(m());
+  const booked = bookDueRules(m(), Date.now());
+  if (!doubles.length && !booked.length) return false;
+  const twice = doubles.map((c) => m().entryById.get(c.id)).filter(Boolean);
+
+  await keepHere([...doubles, ...booked]);
+  await reload();
+  const entries = booked.filter((c) => c.tbl === 'Entries').map((c) => c.data);
+  if (entries.length === 1) {
+    const currency = m().groups.get(entries[0].GroupId)?.project?.currency ?? 0;
+    toast(`${entries[0].Title} fell due: booked ${money(entries[0].Amount, currency)}.`);
+  } else if (entries.length) {
+    toast(`${entries.length} repeating expenses fell due and are booked.`);
+  } else if (twice.length) {
+    toast(`${twice[0].title} was booked twice: the extra copy is gone.`);
+  }
+  if (!DEMO && await store.sync()) await reload();
+  return true;
 }
 
 const m = () => state.model;
@@ -1277,7 +1312,7 @@ function renderRepeating(project) {
           <span class="sub">${esc(r.group?.name ?? '')} · ${esc(ruleLine(r))}</span></span>
         <span class="end">${moneyHtml(r.amount, c, `row-amt ${r.isActive ? '' : 'muted'}`)}</span>
       </button>`).join('') || '<div class="empty">Nothing repeating in this project yet.</div>'}</div>
-    <p class="hint" style="margin:12px 4px">The PC books each one when it falls due, the next time it opens, and the entry reaches the phone on its next sync.</p>`,
+    <p class="hint" style="margin:12px 4px">When one falls due, the phone books it the next time it syncs, or the PC does when it opens, whichever comes first.</p>`,
   { back: `#/p/${project.id}` });
 }
 
@@ -2142,6 +2177,7 @@ setInterval(() => { if (document.visibilityState === 'visible') syncNow({ quiet:
     demoRows = (await (await fetch('test/fixture.json')).json()).rows;
     state.lastSync = new Date().toISOString();
     await reload();
+    await bookRepeating();
     return askSalary();
   }
   if ('serviceWorker' in navigator) {
